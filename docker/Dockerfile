@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-venv \
         xvfb fluxbox x11vnc novnc websockify \
-        tzdata ca-certificates procps \
+        tzdata ca-certificates procps libatomic1 \
         fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
