@@ -41,7 +41,22 @@ def env_bool(name, default):
     return env(name, "true" if default else "false").lower() in ("1", "true", "yes", "ja")
 
 
-URL = env("PRODUCT_URL", "https://www.amazon.de/dp/B0HQJZBMJ1")
+def normalize_url(raw):
+    """Akzeptiert beliebig lange Amazon-Links oder nur die ASIN und macht daraus
+    https://www.amazon.de/dp/<ASIN> (ohne Tracking-Parameter)."""
+    raw = raw.strip()
+    if re.fullmatch(r"[A-Z0-9]{10}", raw, re.I):
+        return f"https://www.amazon.de/dp/{raw.upper()}"
+    m = re.search(r"/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})", raw, re.I)
+    if m:
+        host = re.search(r"https?://([^/]+)", raw)
+        host = host.group(1) if host and "amazon." in host.group(1) else "www.amazon.de"
+        return f"https://{host}/dp/{m.group(1).upper()}"
+    return raw
+
+
+URL_RAW = env("PRODUCT_URL", "https://www.amazon.de/dp/B0HQJZBMJ1")
+URL = normalize_url(URL_RAW)
 START_TIME = env("START_TIME", "13:59:00")
 STOP_TIME = env("STOP_TIME", "14:20:00")
 MAX_ITEM = env_float("MAX_ITEM_PRICE", 1.00)

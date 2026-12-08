@@ -10,6 +10,7 @@ Admin → Nests → Import Egg → `egg/egg-amazon-aktions-bot.json`
 ## 3. Server anlegen
 - 1 Allocation (Port = noVNC-Webzugang), RAM mind. 2 GB, Disk 2 GB
 - VNC-Passwort setzen (6–8 Zeichen)
+- Produkt-URL: beliebig langer Amazon-Link oder nur die ASIN (z. B. `B0HQJZBMJ1`)
 - Server starten, dann im Browser öffnen: `http://<Server-IP>:<Port>/vnc.html?autoconnect=1&resize=scale`
 
 ## 4. Vor 13:59 Uhr erledigen
