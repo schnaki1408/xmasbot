@@ -6,7 +6,7 @@ Ablauf:
   1. Startet Chromium (sichtbar im virtuellen Desktop, per noVNC beobachtbar)
      mit dauerhaftem Profil -> einmal manuell bei Amazon einloggen genuegt.
   2. Wartet bis START_TIME (Europe/Berlin).
-  3. Laedt die Produktseite im Takt RELOAD_INTERVAL neu, bis der Artikel
+  3. Laedt die Produktseite in zufaelligen Abstaenden (RELOAD_MIN-RELOAD_MAX) neu, bis der Artikel
      zum Preis <= MAX_ITEM_PRICE kaufbar ist.
   4. Klickt "Jetzt kaufen" (oder Warenkorb -> Kasse), prueft die Gesamtsumme
      gegen MAX_TOTAL und schickt die Bestellung ab (wenn AUTO_ORDER=true).
@@ -47,7 +47,9 @@ STOP_TIME = env("STOP_TIME", "14:20:00")
 MAX_ITEM = env_float("MAX_ITEM_PRICE", 1.00)
 MAX_TOTAL = env_float("MAX_TOTAL", 5.00)
 AUTO_ORDER = env_bool("AUTO_ORDER", True)
-INTERVAL = env_float("RELOAD_INTERVAL", 1.5)
+SALE_TIME = env("SALE_TIME", "14:00:00")
+RELOAD_MIN = env_float("RELOAD_MIN", 2.0)
+RELOAD_MAX = max(RELOAD_MIN, env_float("RELOAD_MAX", 4.5))
 PROFILE = os.path.join(HOME, "chrome-profile")
 SHOTS = os.path.join(HOME, "screenshots")
 
@@ -70,6 +72,23 @@ def log_change(msg):
     if msg != _last_status:
         _last_status = msg
         log(msg)
+
+
+def next_delay():
+    """Zufaellige Wartezeit bis zum naechsten Neuladen.
+
+    - Vor SALE_TIME: doppelt so lange Pausen (Vorlauf, spart Anfragen).
+    - Grundwert: Dreiecksverteilung zwischen RELOAD_MIN und RELOAD_MAX,
+      Haeufung im unteren Drittel -> kein festes Raster.
+    - Ca. jedes 8. Mal eine zusaetzliche "Denkpause" von 3-8 s.
+    """
+    lo, hi = RELOAD_MIN, RELOAD_MAX
+    if now() < at_today(SALE_TIME):
+        lo, hi = lo * 2, hi * 2
+    d = random.triangular(lo, hi, lo + (hi - lo) / 3)
+    if random.random() < 0.12:
+        d += random.uniform(3, 8)
+    return d
 
 
 def at_today(hms):
@@ -125,7 +144,7 @@ def stdin_reader():
             elif cmd == "status":
                 log(f"Ziel: {URL} | Start {START_TIME} | Stop {STOP_TIME} | "
                     f"max. Artikel {MAX_ITEM:.2f} EUR | max. Gesamt {MAX_TOTAL:.2f} EUR | "
-                    f"AUTO_ORDER={AUTO_ORDER} | Intervall {INTERVAL}s")
+                    f"AUTO_ORDER={AUTO_ORDER} | Neuladen {RELOAD_MIN}-{RELOAD_MAX}s (vor {SALE_TIME} doppelt)")
             elif cmd:
                 log("Befehle: start | status")
     except Exception:
@@ -306,7 +325,8 @@ def try_buy(page):
 
 
 def run_window(ctx, page, until):
-    log(f"Aktionsfenster aktiv bis {until:%H:%M:%S} - lade Produktseite alle ~{INTERVAL}s neu.")
+    log(f"Aktionsfenster aktiv bis {until:%H:%M:%S} - lade zufaellig alle {RELOAD_MIN}-{RELOAD_MAX}s neu "
+        f"(vor {SALE_TIME} doppelt so langsam, gelegentlich laengere Pausen).")
     while now() < until:
         try:
             if page.is_closed():
@@ -321,7 +341,7 @@ def run_window(ctx, page, until):
                 return page
         except PWError as e:
             log(f"Fehler: {str(e).splitlines()[0][:160]}")
-        time.sleep(max(0.3, INTERVAL + random.uniform(-0.3, 0.3)))
+        time.sleep(next_delay())
     log("Zeitfenster abgelaufen ohne abgeschlossene Bestellung.")
     shot(page, "ende")
     return page

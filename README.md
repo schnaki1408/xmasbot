@@ -17,6 +17,10 @@ Admin → Nests → Import Egg → `egg/egg-amazon-aktions-bot.json`
 2. Unter „Mein Konto“ eine **Standardadresse und Standardzahlungsart** hinterlegen – sonst klappt „Jetzt kaufen“ nicht in einem Schritt.
 3. Uhrzeit des Hosts prüfen (`timedatectl` → NTP synchronized: yes).
 
+## Neuladen
+- Zufaellige Pausen zwischen `RELOAD_MIN` und `RELOAD_MAX` (Standard 2,0–4,5 s), gelegentlich 3–8 s extra
+- Vor `SALE_TIME` (14:00:00) doppelt so lange Pausen
+
 ## Konsolenbefehle
 - `status` – zeigt die Konfiguration
 - `start` – legt sofort los (20 Min. Laufzeit), z. B. zum Testen mit einem anderen Produkt und `AUTO_ORDER=false`
