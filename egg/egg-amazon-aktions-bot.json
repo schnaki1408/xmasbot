@@ -1,0 +1,122 @@
+{
+    "_comment": "Amazon Aktions-Bot: virtueller Desktop + noVNC + Playwright",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-08T08:32:03+01:00",
+    "name": "Amazon Aktions-Bot (noVNC)",
+    "author": "admin@example.com",
+    "description": "Chromium in einem virtuellen Desktop, live per noVNC im Browser sichtbar. Wartet bis START_TIME, laedt die Produktseite neu und kauft, sobald der Artikel zum Zielpreis verfuegbar ist.",
+    "features": null,
+    "docker_images": {
+        "xmasbot (GHCR)": "ghcr.io/schnaki1408/xmasbot:latest"
+    },
+    "file_denylist": [],
+    "startup": "bash /home/container/start.sh",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"noVNC bereit\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Installiert Bot-Dateien nach /home/container (Profil + Screenshots bleiben erhalten)\nmkdir -p /mnt/server && cd /mnt/server\ncat > bot.py <<'PYEOF'\n#!/usr/bin/env python3\n\"\"\"\nAmazon-Aktions-Bot fuer Pterodactyl.\n\nAblauf:\n  1. Startet Chromium (sichtbar im virtuellen Desktop, per noVNC beobachtbar)\n     mit dauerhaftem Profil -> einmal manuell bei Amazon einloggen genuegt.\n  2. Wartet bis START_TIME (Europe/Berlin).\n  3. Laedt die Produktseite im Takt RELOAD_INTERVAL neu, bis der Artikel\n     zum Preis <= MAX_ITEM_PRICE kaufbar ist.\n  4. Klickt \"Jetzt kaufen\" (oder Warenkorb -> Kasse), prueft die Gesamtsumme\n     gegen MAX_TOTAL und schickt die Bestellung ab (wenn AUTO_ORDER=true).\n\nKonsolenbefehle (Pterodactyl-Konsole):  start | status\n\"\"\"\nimport os\nimport random\nimport re\nimport sys\nimport threading\nimport time\nimport datetime as dt\nfrom zoneinfo import ZoneInfo\n\nfrom playwright.sync_api import sync_playwright, Error as PWError\n\nTZ = ZoneInfo(\"Europe/Berlin\")\nHOME = \"/home/container\"\n\n\ndef env(name, default):\n    v = os.environ.get(name, \"\").strip()\n    return v if v else default\n\n\ndef env_float(name, default):\n    return float(env(name, str(default)).replace(\",\", \".\"))\n\n\ndef env_bool(name, default):\n    return env(name, \"true\" if default else \"false\").lower() in (\"1\", \"true\", \"yes\", \"ja\")\n\n\nURL = env(\"PRODUCT_URL\", \"https://www.amazon.de/dp/B0HQJZBMJ1\")\nSTART_TIME = env(\"START_TIME\", \"13:59:00\")\nSTOP_TIME = env(\"STOP_TIME\", \"14:20:00\")\nMAX_ITEM = env_float(\"MAX_ITEM_PRICE\", 1.00)\nMAX_TOTAL = env_float(\"MAX_TOTAL\", 5.00)\nAUTO_ORDER = env_bool(\"AUTO_ORDER\", True)\nINTERVAL = env_float(\"RELOAD_INTERVAL\", 1.5)\nPROFILE = os.path.join(HOME, \"chrome-profile\")\nSHOTS = os.path.join(HOME, \"screenshots\")\n\nforce_start = threading.Event()\n_last_status = None\n\n\n# ---------------------------------------------------------------- Helfer\ndef now():\n    return dt.datetime.now(TZ)\n\n\ndef log(msg):\n    print(f\"[{now():%H:%M:%S}] {msg}\", flush=True)\n\n\ndef log_change(msg):\n    \"\"\"Nur loggen, wenn sich der Status geaendert hat (kein Spam beim Reload).\"\"\"\n    global _last_status\n    if msg != _last_status:\n        _last_status = msg\n        log(msg)\n\n\ndef at_today(hms):\n    parts = [int(x) for x in hms.split(\":\")] + [0, 0]\n    return now().replace(hour=parts[0], minute=parts[1], second=parts[2], microsecond=0)\n\n\nPRICE_RE = re.compile(r\"(\\d{1,3}(?:\\.\\d{3})+|\\d+),(\\d{2})\")\n\n\ndef parse_price(text):\n    if not text:\n        return None\n    m = PRICE_RE.search(text.replace(\"\\xa0\", \" \"))\n    if not m:\n        return None\n    return float(m.group(1).replace(\".\", \"\") + \".\" + m.group(2))\n\n\ndef read_total(text):\n    text = (text or \"\").replace(\"\\xa0\", \" \")\n    for kw in (\"Gesamtsumme\", \"Gesamtbetrag\", \"Zahlungsbetrag\", \"Bestellsumme\"):\n        m = re.search(kw + r\".{0,80}?(\\d{1,3}(?:\\.\\d{3})+,\\d{2}|\\d+,\\d{2})\", text, re.I | re.S)\n        if m:\n            return parse_price(m.group(1))\n    return None\n\n\ndef visible(loc):\n    try:\n        return loc.count() > 0 and loc.first.is_visible()\n    except PWError:\n        return False\n\n\ndef shot(page, name):\n    try:\n        os.makedirs(SHOTS, exist_ok=True)\n        path = os.path.join(SHOTS, f\"{now():%Y%m%d-%H%M%S}-{name}.png\")\n        page.screenshot(path=path)\n        log(f\"Screenshot gespeichert: {path}\")\n    except PWError:\n        pass\n\n\ndef stdin_reader():\n    try:\n        for line in sys.stdin:\n            cmd = line.strip().lower()\n            if cmd in (\"start\", \"jetzt\"):\n                force_start.set()\n                log(\"Startsignal erhalten - Bot legt sofort los.\")\n            elif cmd == \"status\":\n                log(f\"Ziel: {URL} | Start {START_TIME} | Stop {STOP_TIME} | \"\n                    f\"max. Artikel {MAX_ITEM:.2f} EUR | max. Gesamt {MAX_TOTAL:.2f} EUR | \"\n                    f\"AUTO_ORDER={AUTO_ORDER} | Intervall {INTERVAL}s\")\n            elif cmd:\n                log(\"Befehle: start | status\")\n    except Exception:\n        pass\n\n\n# ---------------------------------------------------------- Amazon-Logik\nPRICE_SELECTORS = [\n    \"#corePrice_feature_div .a-offscreen\",\n    \"#corePriceDisplay_desktop_feature_div .a-price .a-offscreen\",\n    \"#apex_desktop .a-price .a-offscreen\",\n    \"#buybox .a-price .a-offscreen\",\n    \"#price_inside_buybox\",\n    \"#newBuyBoxPrice\",\n]\n\n\ndef login_state(page):\n    try:\n        if \"amazon.\" not in page.url:\n            return None\n        t = page.locator(\"#nav-link-accountList-nav-line-1\").first.text_content(timeout=1500) or \"\"\n        return \"anmelden\" not in t.lower()\n    except PWError:\n        return None\n\n\ndef is_captcha(page):\n    try:\n        return (\"validatecaptcha\" in page.url.lower()\n                or page.locator(\"form[action*='validateCaptcha']\").count() > 0)\n    except PWError:\n        return False\n\n\ndef item_price(page):\n    for sel in PRICE_SELECTORS:\n        try:\n            loc = page.locator(sel)\n            if loc.count():\n                p = parse_price(loc.first.text_content(timeout=500))\n                if p is not None:\n                    return p\n        except PWError:\n            continue\n    return None\n\n\ndef place_order_button(page):\n    for sel in (\"#submitOrderButtonId input\", \"#bottomSubmitOrderButtonId input\",\n                \"input[name='placeYourOrder1']\", \"#placeYourOrder input\", \"#placeOrder\"):\n        loc = page.locator(sel)\n        if visible(loc):\n            return loc.first\n    loc = page.get_by_role(\"button\", name=re.compile(\n        r\"Jetzt kaufen|Bestellung aufgeben|Zahlungspflichtig bestellen\", re.I))\n    if visible(loc):\n        return loc.first\n    return None\n\n\ndef submit(page, btn, total, verified_item):\n    \"\"\"Gibt True zurueck, wenn der Bot fertig ist, False fuer einen neuen Versuch.\"\"\"\n    if total is not None:\n        log(f\"Gesamtsumme an der Kasse: {total:.2f} EUR\")\n        if total > MAX_TOTAL + 0.001:\n            log(f\"Keine Bestellung: Gesamtsumme liegt ueber MAX_TOTAL ({MAX_TOTAL:.2f} EUR).\")\n            shot(page, \"summe-zu-hoch\")\n            return False\n    elif not verified_item:\n        log(\"Keine Bestellung: Gesamtsumme nicht lesbar und Artikelpreis ungeprueft.\")\n        shot(page, \"summe-unbekannt\")\n        return False\n    else:\n        log(\"Gesamtsumme nicht lesbar, Artikelpreis war aber geprueft - fahre fort.\")\n\n    if not AUTO_ORDER:\n        log(\"AUTO_ORDER=false: Kasse erreicht. Bitte jetzt selbst im Browser (noVNC) bestellen!\")\n        shot(page, \"kasse-erreicht\")\n        return True\n\n    btn.click(timeout=5000)\n    log(\"Bestellung abgeschickt - warte auf Bestaetigung ...\")\n    confirm = re.compile(r\"Bestellung (wurde )?aufgegeben|Vielen Dank,? Ihre Bestellung|Danke,? Ihre Bestellung\", re.I)\n    for _ in range(40):\n        u = page.url.lower()\n        if \"thankyou\" in u or \"thank-you\" in u:\n            break\n        try:\n            if page.get_by_text(confirm).count():\n                break\n        except PWError:\n            pass\n        page.wait_for_timeout(500)\n    else:\n        log(\"Keine eindeutige Bestaetigung erkannt - bitte im Browser bzw. unter 'Meine Bestellungen' pruefen.\")\n        shot(page, \"nach-bestellung\")\n        return True\n    log(\"ERFOLG: Bestellung bestaetigt!\")\n    shot(page, \"bestaetigt\")\n    return True\n\n\ndef finish_order(page, verified_item):\n    deadline = time.time() + 25\n    decline = re.compile(r\"^\\s*(Nein,? danke|Nicht jetzt|Ohne Prime fortfahren)\\s*$\", re.I)\n    while time.time() < deadline:\n        if is_captcha(page):\n            log_change(\"CAPTCHA an der Kasse - bitte im Browser loesen.\")\n            page.wait_for_timeout(1000)\n            deadline += 1\n            continue\n        url = page.url.lower()\n        if \"/ap/signin\" in url:\n            log(\"Amazon verlangt eine (erneute) Anmeldung - bitte im Browser einloggen.\")\n            shot(page, \"login-noetig\")\n            return False\n\n        # Turbo-Checkout (Overlay nach \"Jetzt kaufen\")\n        if visible(page.locator(\"#turbo-checkout-iframe\")):\n            frame = page.frame_locator(\"#turbo-checkout-iframe\")\n            btn = frame.locator(\"#turbo-checkout-pyo-button\")\n            if visible(btn):\n                try:\n                    text = frame.locator(\"body\").inner_text(timeout=3000)\n                except PWError:\n                    text = \"\"\n                return submit(page, btn, read_total(text), verified_item)\n\n        # Klassische Kasse\n        elif \"/checkout/\" in url or \"/gp/buy/\" in url:\n            btn = place_order_button(page)\n            if btn is not None:\n                try:\n                    text = page.locator(\"body\").inner_text(timeout=3000)\n                except PWError:\n                    text = \"\"\n                return submit(page, btn, read_total(text), verified_item)\n\n        # Prime-Werbung o. Ae. wegklicken (nur Ablehnen-Buttons)\n        try:\n            d = page.get_by_text(decline)\n            if visible(d):\n                d.first.click(timeout=2000)\n        except PWError:\n            pass\n        page.wait_for_timeout(300)\n\n    log(\"Kasse nicht rechtzeitig erreicht - neuer Versuch.\")\n    shot(page, \"kasse-timeout\")\n    return False\n\n\ndef try_buy(page):\n    \"\"\"None = nicht kaufbar, True = fertig, False = Versuch fehlgeschlagen.\"\"\"\n    buy = page.locator(\"#buy-now-button\")\n    cart = page.locator(\"#add-to-cart-button\")\n    can_buy, can_cart = visible(buy), visible(cart)\n    price = item_price(page)\n    ptxt = f\"{price:.2f} EUR\" if price is not None else \"unbekannt\"\n\n    if not (can_buy or can_cart):\n        log_change(f\"Noch nicht kaufbar (Preis: {ptxt}) - lade weiter neu ...\")\n        return None\n    if price is not None and price > MAX_ITEM + 0.001:\n        log_change(f\"Kaufbar, aber Preis {ptxt} > MAX_ITEM_PRICE - warte weiter ...\")\n        return None\n\n    log(f\"KAUFBAR! Preis: {ptxt} - starte Kauf ...\")\n    if can_buy:\n        buy.first.click(timeout=5000)\n    else:\n        cart.first.click(timeout=5000)\n        page.wait_for_timeout(1500)\n        page.goto(\"https://www.amazon.de/gp/cart/view.html\", wait_until=\"domcontentloaded\")\n        page.locator(\"input[name='proceedToRetailCheckout']\").first.click(timeout=8000)\n    return finish_order(page, price is not None)\n\n\ndef run_window(ctx, page, until):\n    log(f\"Aktionsfenster aktiv bis {until:%H:%M:%S} - lade Produktseite alle ~{INTERVAL}s neu.\")\n    while now() < until:\n        try:\n            if page.is_closed():\n                page = ctx.new_page()\n            page.goto(URL, wait_until=\"domcontentloaded\", timeout=20000)\n            if is_captcha(page):\n                log(\"CAPTCHA erkannt - bitte im Browser (noVNC) loesen, Bot wartet.\")\n                while is_captcha(page) and now() < until:\n                    time.sleep(1)\n                continue\n            if try_buy(page) is True:\n                return page\n        except PWError as e:\n            log(f\"Fehler: {str(e).splitlines()[0][:160]}\")\n        time.sleep(max(0.3, INTERVAL + random.uniform(-0.3, 0.3)))\n    log(\"Zeitfenster abgelaufen ohne abgeschlossene Bestellung.\")\n    shot(page, \"ende\")\n    return page\n\n\n# ------------------------------------------------------------------ Main\ndef main():\n    log(\"Amazon-Aktions-Bot gestartet.\")\n    log(f\"Ziel: {URL}\")\n    log(f\"Start {START_TIME}, Stop {STOP_TIME} (Europe/Berlin), max. Artikelpreis {MAX_ITEM:.2f} EUR, \"\n        f\"max. Gesamtsumme {MAX_TOTAL:.2f} EUR, AUTO_ORDER={AUTO_ORDER}\")\n    threading.Thread(target=stdin_reader, daemon=True).start()\n\n    with sync_playwright() as p:\n        ctx = p.chromium.launch_persistent_context(\n            PROFILE,\n            headless=False,\n            no_viewport=True,\n            locale=\"de-DE\",\n            timezone_id=\"Europe/Berlin\",\n            args=[\"--start-maximized\", \"--disable-dev-shm-usage\", \"--no-first-run\",\n                  \"--disable-blink-features=AutomationControlled\"],\n            ignore_default_args=[\"--enable-automation\"],\n        )\n        page = ctx.pages[0] if ctx.pages else ctx.new_page()\n        try:\n            page.goto(URL, wait_until=\"domcontentloaded\", timeout=30000)\n        except PWError as e:\n            log(f\"Produktseite konnte nicht geladen werden: {str(e).splitlines()[0]}\")\n\n        state = login_state(page)\n        if state is False:\n            log(\"NICHT bei Amazon angemeldet -> bitte jetzt per noVNC im Browser einloggen!\")\n        elif state:\n            log(\"Bei Amazon angemeldet.\")\n\n        start, stop = at_today(START_TIME), at_today(STOP_TIME)\n        if now() >= stop:\n            log(\"Das heutige Zeitfenster ist vorbei. Mit 'start' in der Konsole sofort loslegen.\")\n\n        last_note = None\n        while not force_start.is_set():\n            n = now()\n            if start <= n < stop:\n                break\n            if n < start:\n                mins = int((start - n).total_seconds() // 60)\n                step = 1 if mins < 10 else 15\n                if mins % step == 0 and mins != last_note:\n                    last_note = mins\n                    st = login_state(page) if not page.is_closed() else None\n                    hint = \" | Login: OK\" if st else (\" | Login: FEHLT!\" if st is False else \"\")\n                    log(f\"Noch {mins} Min. bis zum Start um {START_TIME}{hint}\")\n            time.sleep(0.5)\n\n        until = stop if not force_start.is_set() else now() + dt.timedelta(minutes=20)\n        page = run_window(ctx, page, until)\n\n        log(\"Bot fertig. Browser bleibt offen - Server in Pterodactyl stoppen, wenn du fertig bist.\")\n        while True:\n            time.sleep(3600)\n\n\nif __name__ == \"__main__\":\n    try:\n        main()\n    except KeyboardInterrupt:\n        log(\"Beendet.\")\nPYEOF\ncat > start.sh <<'SHEOF'\n#!/bin/bash\n# Startet virtuellen Desktop (Xvfb + Fluxbox), VNC, noVNC-Webzugang und den Bot.\ncd /home/container || exit 1\nexport HOME=/home/container\nexport DISPLAY=:1\nRES=\"${SCREEN_RES:-1600x900}\"\n\nmkdir -p .vnc chrome-profile screenshots\nrm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null\nrm -f chrome-profile/SingletonLock chrome-profile/SingletonSocket chrome-profile/SingletonCookie 2>/dev/null\n\nXvfb :1 -screen 0 \"${RES}x24\" -nolisten tcp >/dev/null 2>&1 &\nfor i in $(seq 1 50); do [ -e /tmp/.X11-unix/X1 ] && break; sleep 0.1; done\nfluxbox >/dev/null 2>&1 &\n\nx11vnc -storepasswd \"${VNC_PASSWORD}\" .vnc/passwd >/dev/null 2>&1\nx11vnc -display :1 -rfbauth .vnc/passwd -forever -shared -localhost -rfbport 5901 \\\n       -noxdamage -quiet -bg -o .vnc/x11vnc.log\nwebsockify --web /usr/share/novnc \"0.0.0.0:${SERVER_PORT}\" localhost:5901 > .vnc/websockify.log 2>&1 &\nsleep 1\n\necho \"noVNC bereit: http://<Server-IP>:${SERVER_PORT}/vnc.html?autoconnect=1&resize=scale\"\nexec /opt/venv/bin/python -u bot.py\nSHEOF\nchmod +x start.sh\nmkdir -p chrome-profile screenshots\necho \"Installation abgeschlossen.\"\n",
+            "container": "debian:bookworm-slim",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "VNC-Passwort",
+            "description": "Passwort fuer den noVNC-Zugang (6-8 Zeichen, VNC nutzt max. 8).",
+            "env_variable": "VNC_PASSWORD",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|min:6|max:8",
+            "field_type": "text"
+        },
+        {
+            "name": "Produkt-URL",
+            "description": "Amazon-Produktseite.",
+            "env_variable": "PRODUCT_URL",
+            "default_value": "https://www.amazon.de/dp/B0HQJZBMJ1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:500",
+            "field_type": "text"
+        },
+        {
+            "name": "Startzeit",
+            "description": "Ab wann neu geladen wird (HH:MM:SS, Europe/Berlin).",
+            "env_variable": "START_TIME",
+            "default_value": "13:59:00",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^\\d{2}:\\d{2}(:\\d{2})?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Stoppzeit",
+            "description": "Bis wann der Bot es versucht (HH:MM:SS).",
+            "env_variable": "STOP_TIME",
+            "default_value": "14:20:00",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^\\d{2}:\\d{2}(:\\d{2})?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Max. Artikelpreis",
+            "description": "Nur kaufen, wenn der Preis auf der Produktseite hoechstens so hoch ist (EUR).",
+            "env_variable": "MAX_ITEM_PRICE",
+            "default_value": "1.00",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:10",
+            "field_type": "text"
+        },
+        {
+            "name": "Max. Gesamtsumme",
+            "description": "Bestellung nur abschicken, wenn die Gesamtsumme an der Kasse hoechstens so hoch ist (EUR).",
+            "env_variable": "MAX_TOTAL",
+            "default_value": "5.00",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:10",
+            "field_type": "text"
+        },
+        {
+            "name": "Automatisch bestellen",
+            "description": "true = Bestellung selbst abschicken, false = an der Kasse anhalten.",
+            "env_variable": "AUTO_ORDER",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Reload-Intervall",
+            "description": "Sekunden zwischen den Neuladevorgaengen.",
+            "env_variable": "RELOAD_INTERVAL",
+            "default_value": "1.5",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:5",
+            "field_type": "text"
+        },
+        {
+            "name": "Bildschirmaufloesung",
+            "description": "Aufloesung des virtuellen Desktops.",
+            "env_variable": "SCREEN_RES",
+            "default_value": "1600x900",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^\\d+x\\d+$/",
+            "field_type": "text"
+        }
+    ]
+}
